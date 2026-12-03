@@ -276,7 +276,7 @@ jobs:
 
             RENPY_VER="8.5.0"
             wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY7_VER}-sdk.tar.bz2" 2>/dev/null || true
-            wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY7_VER}-sdk.tar.bz2"
+            wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY_VER}-sdk.tar.bz2"
             tar -xjf "renpy-${RENPY7_VER}-sdk.tar.bz2" 2>/dev/null || true
             tar -xjf "renpy-${RENPY7_VER}-sdk.tar.bz2"
             mv "renpy-${RENPY7_VER}-sdk" toolchain/renpy_sdk
@@ -579,7 +579,6 @@ jobs:
               fi
             done
 
-            # Cleanly re-encode MP3s; fallback to silent MP3 if corrupt so WebAudio EncodingError never crashes
             find game_src/game -type f -iname "*.mp3" | while read -r amp3; do
               if ffmpeg -nostdin -y -i "$amp3" -vn -map_metadata -1 -ar 44100 -ac 2 -c:a libmp3lame -b:a 192k "${amp3}.norm.mp3" >/dev/null 2>&1 && [ -s "${amp3}.norm.mp3" ]; then
                 mv "${amp3}.norm.mp3" "$amp3"
@@ -609,6 +608,7 @@ jobs:
 
           gzip_path = "web_out/game.zip"
           if os.path.exists(gzip_path):
+              aggressive = os.path.getsize(gzip_path) > (85 * 1024 * 1024)
               tmp_zip = gzip_path + ".clean"
               with zipfile.ZipFile(gzip_path, 'r') as zin:
                   existing_names = set(zin.namelist())
@@ -623,9 +623,9 @@ jobs:
                           is_video = low.endswith(('.webm', '.mp4', '.mkv', '.ogv', '.avi', '.mov'))
                           is_media = low.endswith(('.png', '.jpg', '.jpeg', '.webp', '.avif', '.ogg', '.mp3', '.wav'))
                           is_core_ui = ('gui/' in low or 'window_icon' in low or 'presplash' in low or '_placeholders/' in low)
-                          is_heavy_offload = (not is_core_ui and not low.endswith(('.rpy', '.rpyc', '.txt', '.json')) and item.file_size > (1024 * 1024))
+                          is_oversized = (aggressive and not is_core_ui and not low.endswith(('.rpy', '.rpyc', '.txt', '.json', '.ttf', '.otf')) and item.file_size > (1024 * 1024))
 
-                          if is_video or (is_media and not is_core_ui) or is_heavy_offload:
+                          if is_video or (is_media and not is_core_ui) or is_oversized:
                               dest_rel = fn if fn.startswith('game/') else ('game/' + fn)
                               dest_path = os.path.join("web_out", dest_rel)
                               os.makedirs(os.path.dirname(dest_path), exist_ok=True)
@@ -643,13 +643,11 @@ jobs:
               os.replace(tmp_zip, gzip_path)
           SPLITZIP
 
+            SPLIT_GAME_ZIP="0"
             if [ -f "web_out/game.zip" ]; then
               GZIP_SIZE=$(stat -c%s "web_out/game.zip")
               if [ "$GZIP_SIZE" -gt 99614720 ]; then
-                GZIP_MB=$((GZIP_SIZE / 1048576))
-                notify_tg "⚠️ Failed & Skipped: $ARCHIVE on $TARGET_LABEL (game.zip is ${GZIP_MB}MB > 95MB GitHub push safe limit)"
-                rm -rf web_out chunks_out script_order.json
-                continue
+                SPLIT_GAME_ZIP="1"
               fi
             fi
 
@@ -716,11 +714,28 @@ jobs:
           if os.path.exists(prog_dir):
               shutil.rmtree(prog_dir)
 
+          game_zip_parts = []
+          gzip_path = "web_out/game.zip"
+          if os.environ.get("SPLIT_GAME_ZIP") == "1" and os.path.exists(gzip_path):
+              part_size = 45 * 1024 * 1024
+              p_idx = 0
+              with open(gzip_path, "rb") as gf:
+                  while True:
+                      buf = gf.read(part_size)
+                      if not buf:
+                          break
+                      pname = f"gamezip_part_{p_idx:03d}.bin"
+                      with open(os.path.join(chunks_dir, pname), "wb") as pf:
+                          pf.write(buf)
+                      game_zip_parts.append(pname)
+                      p_idx += 1
+              os.remove(gzip_path)
+
           with open("web_out/stream_manifest.json", "w", encoding="utf-8") as f:
-              json.dump(manifest, f)
+              json.dump({"manifest": manifest, "game_zip_parts": game_zip_parts}, f)
           PYSCRIPT
 
-            python3 pack_chunks.py
+            SPLIT_GAME_ZIP="$SPLIT_GAME_ZIP" python3 pack_chunks.py
             rm -f script_order.json
 
             GH_TOKEN="$GH_TOKEN" gh release delete "$TAG" --repo "$TARGET_REPO" --yes --cleanup-tag 2>&1 || true
@@ -738,8 +753,8 @@ jobs:
               continue
             fi
 
-            if ls chunks_out/chunk_*.zip 1> /dev/null 2>&1; then
-              if ! GH_TOKEN="$GH_TOKEN" gh release upload "$TAG" chunks_out/chunk_*.zip --repo "$TARGET_REPO" --clobber 2>&1; then
+            if ls chunks_out/*.zip chunks_out/*.bin 1> /dev/null 2>&1; then
+              if ! GH_TOKEN="$GH_TOKEN" gh release upload "$TAG" chunks_out/* --repo "$TARGET_REPO" --clobber 2>&1; then
                 notify_tg "⚠️ Failed & Skipped: $ARCHIVE on $TARGET_LABEL (GitHub Release upload error)"
                 rm -rf web_out chunks_out pack_chunks.py
                 continue
@@ -756,7 +771,14 @@ jobs:
           base_url = worker + "/?url=https://github.com/" + repo + "/releases/download/" + tag
 
           with open("web_out/stream_manifest.json", "r", encoding="utf-8") as f:
-              manifest = json.load(f)
+              raw_data = json.load(f)
+
+          if isinstance(raw_data, dict) and "manifest" in raw_data:
+              manifest = raw_data["manifest"]
+              game_zip_parts = raw_data.get("game_zip_parts", [])
+          else:
+              manifest = raw_data
+              game_zip_parts = []
 
           chunks = sorted(list(set(manifest.values())))
 
@@ -777,6 +799,7 @@ jobs:
             const BASE_URL = __BASE_URL__;
             const MANIFEST = __MANIFEST__;
             const ALL_CHUNKS = __CHUNKS__;
+            const GAME_ZIP_PARTS = __GAME_ZIP_PARTS__;
             const MAX_BUFFER_BYTES = 384 * 1024 * 1024;
 
             let hud = null;
@@ -814,6 +837,12 @@ jobs:
               const bn = cleanPath.split('/').pop();
               if (bn && BASENAME_MAP.has(bn)) return BASENAME_MAP.get(bn);
               return null;
+            }
+
+            function isGameZipRequest(rawUrl) {
+              if (!rawUrl || typeof rawUrl !== 'string' || GAME_ZIP_PARTS.length === 0) return false;
+              const cleanPath = rawUrl.split('?')[0].split('#')[0].toLowerCase();
+              return cleanPath === 'game.zip' || cleanPath.endsWith('/game.zip');
             }
 
             function writeToEmscriptenFS(relPath, uint8Data) {
@@ -959,33 +988,71 @@ jobs:
               return bUrl;
             }
 
+            let mergedGameZipPromise = null;
+            async function getMergedGameZipBytes() {
+              if (mergedGameZipPromise) return mergedGameZipPromise;
+              mergedGameZipPromise = (async () => {
+                const buffers = [];
+                let totalLen = 0;
+                for (const part of GAME_ZIP_PARTS) {
+                  updateHud(`Loading ${part}...`);
+                  const res = await fetchWithRetry(BASE_URL + "/" + part, 2);
+                  if (!res || !res.ok) return null;
+                  const ab = await res.arrayBuffer();
+                  buffers.push(ab);
+                  totalLen += ab.byteLength;
+                }
+                const merged = new Uint8Array(totalLen);
+                let offset = 0;
+                for (const ab of buffers) {
+                  merged.set(new Uint8Array(ab), offset);
+                  offset += ab.byteLength;
+                }
+                return merged;
+              })();
+              return mergedGameZipPromise;
+            }
+
             const mediaProto = HTMLMediaElement.prototype;
             const origSrcDesc = Object.getOwnPropertyDescriptor(mediaProto, 'src');
             const origSetAttr = Element.prototype.setAttribute;
             const origMediaLoad = mediaProto.load;
+            const origMediaPlay = mediaProto.play;
             const origAppendChild = Node.prototype.appendChild;
+
+            function attachBlobToMedia(target, sourceEl, bUrl) {
+              if (sourceEl && sourceEl !== target) {
+                origSrcDesc.set.call(sourceEl, bUrl);
+              }
+              origSrcDesc.set.call(target, bUrl);
+              target._streamingMedia = false;
+              const pendingPlay = target._pendingPlayResolve;
+              target._pendingPlayResolve = null;
+              origMediaLoad.call(target);
+              if (typeof pendingPlay === 'function') {
+                const p = origMediaPlay.call(target);
+                if (p && p.then) p.then(pendingPlay, pendingPlay);
+                else pendingPlay();
+              } else {
+                origMediaPlay.call(target).catch(() => {});
+              }
+            }
 
             function patchMediaElement(el, rawVal) {
               const info = resolveAsset(rawVal);
               if (!info) return false;
-              const target = (el instanceof HTMLSourceElement && el.parentElement) ? el.parentElement : el;
+              const isSource = (el instanceof HTMLSourceElement);
+              const target = (isSource && el.parentElement) ? el.parentElement : el;
+              const sourceEl = isSource ? el : null;
               target._pendingStreamInfo = info;
               target._streamingMedia = true;
               if (blobUrlCache.has(info.key)) {
-                const bUrl = blobUrlCache.get(info.key);
-                if (el instanceof HTMLSourceElement) origSrcDesc.set.call(el, bUrl);
-                origSrcDesc.set.call(target, bUrl);
-                target._streamingMedia = false;
-                origMediaLoad.call(target);
+                attachBlobToMedia(target, sourceEl, blobUrlCache.get(info.key));
                 return true;
               }
               getVideoBlobUrl(info).then(bUrl => {
                 if (bUrl && target._pendingStreamInfo === info) {
-                  if (el instanceof HTMLSourceElement) origSrcDesc.set.call(el, bUrl);
-                  origSrcDesc.set.call(target, bUrl);
-                  target._streamingMedia = false;
-                  origMediaLoad.call(target);
-                  target.play().catch(() => {});
+                  attachBlobToMedia(target, sourceEl, bUrl);
                 } else {
                   target._streamingMedia = false;
                 }
@@ -1039,12 +1106,25 @@ jobs:
               return origMediaLoad.apply(this, arguments);
             };
 
+            mediaProto.play = function() {
+              if (this._streamingMedia && this._pendingStreamInfo && !blobUrlCache.has(this._pendingStreamInfo.key)) {
+                return new Promise(resolve => {
+                  this._pendingPlayResolve = resolve;
+                });
+              }
+              return origMediaPlay.apply(this, arguments);
+            };
+
             for (let i = 0; i < Math.min(6, ALL_CHUNKS.length); i++) {
               loadChunk(ALL_CHUNKS[i], false, 6).catch(() => {});
             }
 
             window.fetch = async function(resource, init) {
               const rawUrl = (typeof resource === 'string') ? resource : (resource && resource.url) || '';
+              if (isGameZipRequest(rawUrl)) {
+                const merged = await getMergedGameZipBytes();
+                if (merged) return new Response(merged.buffer, { status: 200, headers: { 'Content-Type': 'application/zip' } });
+              }
               const info = resolveAsset(rawUrl);
               if (info) {
                 const rec = await getAssetRecord(info);
@@ -1056,13 +1136,39 @@ jobs:
             const origOpen = XMLHttpRequest.prototype.open;
             const origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
+              this._isGameZip = isGameZipRequest(url);
               this._streamInfo = resolveAsset(url);
               return origOpen.apply(this, arguments);
             };
             XMLHttpRequest.prototype.send = function(body) {
+              const xhr = this;
+              if (xhr._isGameZip) {
+                getMergedGameZipBytes().then(merged => {
+                  if (!merged) {
+                    Object.defineProperty(xhr, 'status', { value: 404, configurable: true });
+                    Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                    xhr.dispatchEvent(new Event('readystatechange'));
+                    xhr.dispatchEvent(new Event('error'));
+                    return;
+                  }
+                  const ab = merged.buffer.slice(merged.byteOffset, merged.byteOffset + merged.byteLength);
+                  let respVal = ab;
+                  if (xhr.responseType === 'blob') respVal = new Blob([merged], { type: 'application/zip' });
+                  else if (xhr.responseType === 'text' || xhr.responseType === '') respVal = new TextDecoder().decode(merged);
+                  else if (xhr.responseType === 'json') respVal = JSON.parse(new TextDecoder().decode(merged));
+                  Object.defineProperty(xhr, 'status', { value: 200, configurable: true });
+                  Object.defineProperty(xhr, 'statusText', { value: 'OK', configurable: true });
+                  Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                  Object.defineProperty(xhr, 'response', { value: respVal, configurable: true });
+                  if (xhr.responseType === '' || xhr.responseType === 'text') Object.defineProperty(xhr, 'responseText', { value: respVal, configurable: true });
+                  xhr.dispatchEvent(new Event('readystatechange'));
+                  xhr.dispatchEvent(new Event('load'));
+                  xhr.dispatchEvent(new Event('loadend'));
+                });
+                return;
+              }
               const info = this._streamInfo;
               if (!info) return origSend.apply(this, arguments);
-              const xhr = this;
               getAssetRecord(info).then(rec => {
                 if (!rec) {
                   Object.defineProperty(xhr, 'status', { value: 404, configurable: true });
@@ -1092,7 +1198,8 @@ jobs:
           hook = (js_template
                   .replace("__BASE_URL__", json.dumps(base_url))
                   .replace("__MANIFEST__", json.dumps(manifest))
-                  .replace("__CHUNKS__", json.dumps(chunks)))
+                  .replace("__CHUNKS__", json.dumps(chunks))
+                  .replace("__GAME_ZIP_PARTS__", json.dumps(game_zip_parts)))
 
           with open("web_out/index.html", "r", encoding="utf-8") as f:
               html = f.read()
