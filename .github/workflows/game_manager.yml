@@ -620,24 +620,23 @@ jobs:
                               continue
                           fn = item.filename.lstrip('/')
                           low = fn.lower()
-                          is_video = low.endswith(('.webm', '.mp4', '.mkv', '.ogv', '.avi', '.mov'))
                           is_media = low.endswith(('.png', '.jpg', '.jpeg', '.webp', '.avif', '.ogg', '.mp3', '.wav'))
                           is_core_ui = ('gui/' in low or 'window_icon' in low or 'presplash' in low or '_placeholders/' in low)
-                          is_oversized = (aggressive and not is_core_ui and not low.endswith(('.rpy', '.rpyc', '.txt', '.json', '.ttf', '.otf')) and item.file_size > (1024 * 1024))
+                          is_oversized = (aggressive and not is_core_ui and not low.endswith(('.rpy', '.rpyc', '.txt', '.json', '.ttf', '.otf', '.webm', '.mp4', '.mkv', '.ogv', '.avi', '.mov')) and item.file_size > (1024 * 1024))
 
-                          if is_video or (is_media and not is_core_ui) or is_oversized:
+                          # Keep .webm videos inside game.zip so browser does not hit 404 / NotSupportedError on /game/.../*.webm
+                          if (is_media and not is_core_ui) or is_oversized:
                               dest_rel = fn if fn.startswith('game/') else ('game/' + fn)
                               dest_path = os.path.join("web_out", dest_rel)
                               os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                               with open(dest_path, "wb") as out_f:
                                   out_f.write(zin.read(item.filename))
 
-                              if not is_video:
-                                  rel_inside_game = fn[5:] if fn.startswith('game/') else fn
-                                  ph_path = f"game/_placeholders/{rel_inside_game}" if has_game_prefix else f"_placeholders/{rel_inside_game}"
-                                  if ph_path not in existing_names:
-                                      zout.writestr(ph_path, b"")
-                                      existing_names.add(ph_path)
+                              rel_inside_game = fn[5:] if fn.startswith('game/') else fn
+                              ph_path = f"game/_placeholders/{rel_inside_game}" if has_game_prefix else f"_placeholders/{rel_inside_game}"
+                              if ph_path not in existing_names:
+                                  zout.writestr(ph_path, b"")
+                                  existing_names.add(ph_path)
                           else:
                               zout.writestr(item, zin.read(item.filename))
               os.replace(tmp_zip, gzip_path)
@@ -679,7 +678,7 @@ jobs:
 
           def priority_key(item):
               p = item[1].lower()
-              if p.endswith('.webm') or any(k in p for k in ['menu', 'black', 'idle', 'hover', 'logo']):
+              if any(k in p for k in ['menu', 'black', 'idle', 'hover', 'logo']):
                   return (0, 0, natural_tokens(p))
               if p in rank_map:
                   return (1, rank_map[p], natural_tokens(p))
@@ -1034,7 +1033,8 @@ jobs:
                 if (p && p.then) p.then(pendingPlay, pendingPlay);
                 else pendingPlay();
               } else {
-                origMediaPlay.call(target).catch(() => {});
+                const playRes = origMediaPlay.call(target);
+                if (playRes && typeof playRes.catch === 'function') playRes.catch(() => {});
               }
             }
 
