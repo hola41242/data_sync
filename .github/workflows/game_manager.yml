@@ -275,12 +275,11 @@ jobs:
             rm -f "renpy-${RENPY7_VER}-sdk.tar.bz2"
 
             RENPY_VER="8.5.0"
-            wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY7_VER}-sdk.tar.bz2" 2>/dev/null || true
             wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY_VER}-sdk.tar.bz2"
             tar -xjf "renpy-${RENPY7_VER}-sdk.tar.bz2" 2>/dev/null || true
-            tar -xjf "renpy-${RENPY7_VER}-sdk.tar.bz2"
-            mv "renpy-${RENPY7_VER}-sdk" toolchain/renpy_sdk
-            rm -f "renpy-${RENPY7_VER}-sdk.tar.bz2"
+            tar -xjf "renpy-${RENPY_VER}-sdk.tar.bz2"
+            mv "renpy-${RENPY_VER}-sdk" toolchain/renpy_sdk
+            rm -f "renpy-${RENPY_VER}-sdk.tar.bz2"
 
             wget -q "https://www.renpy.org/dl/${RENPY_VER}/renpy-${RENPY_VER}-web.zip"
             unzip -q "renpy-${RENPY_VER}-web.zip" -d temp_web/
@@ -620,22 +619,23 @@ jobs:
                           low = fn.lower()
                           is_video = low.endswith(('.webm', '.mp4', '.mkv', '.ogv', '.avi', '.mov'))
                           is_media = low.endswith(('.png', '.jpg', '.jpeg', '.webp', '.avif', '.ogg', '.mp3', '.wav'))
+                          is_font = low.endswith(('.ttf', '.otf', '.woff', '.woff2'))
                           is_core_ui = ('gui/' in low or 'window_icon' in low or 'presplash' in low or '_placeholders/' in low)
-                          is_heavy_offload = (not is_core_ui and not low.endswith(('.rpy', '.rpyc', '.txt', '.json')) and item.file_size > (1024 * 1024))
+                          is_heavy_offload = (not is_core_ui and not is_font and not low.endswith(('.rpy', '.rpyc', '.txt', '.json')) and item.file_size > (1024 * 1024))
 
-                          if is_video or (is_media and not is_core_ui) or is_heavy_offload:
+                          # Keep videos inside game.zip so Ren'Py web & browser decode them reliably without 404 / NotSupportedError
+                          if not is_video and ((is_media and not is_core_ui) or is_heavy_offload):
                               dest_rel = fn if fn.startswith('game/') else ('game/' + fn)
                               dest_path = os.path.join("web_out", dest_rel)
                               os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                               with open(dest_path, "wb") as out_f:
                                   out_f.write(zin.read(item.filename))
 
-                              if not is_video:
-                                  rel_inside_game = fn[5:] if fn.startswith('game/') else fn
-                                  ph_path = f"game/_placeholders/{rel_inside_game}" if has_game_prefix else f"_placeholders/{rel_inside_game}"
-                                  if ph_path not in existing_names:
-                                      zout.writestr(ph_path, b"")
-                                      existing_names.add(ph_path)
+                              rel_inside_game = fn[5:] if fn.startswith('game/') else fn
+                              ph_path = f"game/_placeholders/{rel_inside_game}" if has_game_prefix else f"_placeholders/{rel_inside_game}"
+                              if ph_path not in existing_names:
+                                  zout.writestr(ph_path, b"")
+                                  existing_names.add(ph_path)
                           else:
                               zout.writestr(item, zin.read(item.filename))
               os.replace(tmp_zip, gzip_path)
@@ -679,7 +679,7 @@ jobs:
 
           def priority_key(item):
               p = item[1].lower()
-              if any(k in p for k in ['menu', 'black', 'idle', 'hover', 'logo']) or p.endswith('.webm'):
+              if any(k in p for k in ['menu', 'black', 'idle', 'hover', 'logo']):
                   return (0, 0, natural_tokens(p))
               if p in rank_map:
                   return (1, rank_map[p], natural_tokens(p))
@@ -968,6 +968,14 @@ jobs:
               if (!info) return false;
               const target = (el instanceof HTMLSourceElement && el.parentElement) ? el.parentElement : el;
               target._pendingStreamInfo = info;
+              if (!target._streamErrorGuard) {
+                target._streamErrorGuard = true;
+                target.addEventListener('error', function(ev) {
+                  if (this._pendingStreamInfo && (!this.currentSrc || !this.currentSrc.startsWith('blob:'))) {
+                    ev.stopImmediatePropagation();
+                  }
+                }, true);
+              }
               if (blobUrlCache.has(info.key)) {
                 const bUrl = blobUrlCache.get(info.key);
                 if (el instanceof HTMLSourceElement) origSrcDesc.set.call(el, bUrl);
